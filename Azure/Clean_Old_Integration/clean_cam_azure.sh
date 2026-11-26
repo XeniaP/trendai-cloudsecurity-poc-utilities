@@ -10,6 +10,7 @@ set -euo pipefail
 #  - Custom role definitions
 #  - App registrations
 #  - Service principals (orphans)
+#  - Resources tagged with the key dspm (any value)
 #  - Resource groups
 #
 # Usage:
@@ -190,16 +191,39 @@ delete_service_principals() {
 }
 
 delete_keyvaults_in_resource_group() {
+  local subscription="$1"
+  local purge_command
   PREFIJOS=("dspm" "trendmicro" "v1" "amle")
 
   for PREFIJO in "${PREFIJOS[@]}"; do
-      DELETED_MATCHES=$(az keyvault list-deleted --query "[?starts_with(name, '$PREFIJO')].name" -o tsv)
+      DELETED_MATCHES=$(az keyvault list-deleted --subscription "$subscription" --query "[?starts_with(name, '$PREFIJO')].name" -o tsv)
 
       for KV in $DELETED_MATCHES; do
-          echo "Purgando match encontrado: $KV"
-          az keyvault purge --name "$KV" --no-wait
+          printf -v purge_command 'az keyvault purge --subscription %q --name %q --no-wait' "$subscription" "$KV"
+          run "$purge_command"
       done
   done
+}
+
+delete_dspm_resources() {
+  local subscription="$1"
+  local resource_ids resource_id delete_command
+  if ! resource_ids="$(az resource list --subscription "$subscription" --tag dspm --query '[].id' -o tsv)"; then
+    log "ERROR: Could not list resources tagged dspm in subscription $subscription."
+    return 1
+  fi
+
+  if [[ -z "$resource_ids" ]]; then
+    log "No resources tagged dspm found."
+    return 0
+  fi
+
+  log "Deleting resources tagged dspm..."
+  while IFS= read -r resource_id; do
+    [[ -z "$resource_id" ]] && continue
+    printf -v delete_command 'az resource delete --subscription %q --ids %q' "$subscription" "$resource_id"
+    run "$delete_command"
+  done <<< "$resource_ids"
 }
 
 delete_resource_groups() {
@@ -249,10 +273,11 @@ for sub in "${subs[@]}"; do
   # 3) Delete custom roles
   delete_custom_roles "$matching_role_ids"
 
-  # 4) Delete resource groups last
+  # 4) Delete tagged resources before deleting resource groups
+  delete_dspm_resources "$sub"
   delete_resource_groups "$matching_rgs"
 
-  delete_keyvaults_in_resource_group 
+  delete_keyvaults_in_resource_group "$sub"
 
   # 5) Delete apps and SPs
   #delete_app_registrations "$matching_app_ids"
