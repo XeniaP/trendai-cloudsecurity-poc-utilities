@@ -1,9 +1,52 @@
 #!/bin/bash
+# Preview the cleanup across active, visible projects with DRY_RUN=1.
 
 PREFIX="v1-avtd"
 REGION="us-east4" 
+DRY_RUN="${DRY_RUN:-0}"
 
-PROJECTS=$(gcloud projects list --filter="lifecycleState=ACTIVE" --format="value(projectId)")
+run_cleanup() {
+    if [[ "$DRY_RUN" == 1 ]]; then
+        printf '[DRY-RUN]'
+        printf ' %q' "$@"
+        printf '\n'
+    else
+        "$@"
+    fi
+}
+
+cleanup_cam_iam() {
+    local project="$1" bindings role member accounts email
+    local deleted_member_pattern='^deleted:serviceAccount:vision-one-service-account@[a-z][a-z0-9-]*\.iam\.gserviceaccount\.com\?uid=[0-9]+$'
+    local status=0
+
+    if bindings=$(gcloud projects get-iam-policy "$project" \
+        --flatten='bindings[].members' --format='value(bindings.role,bindings.members)'); then
+        while IFS=$'\t' read -r role member; do
+            [[ -n "$role" && "$member" =~ $deleted_member_pattern ]] || continue
+            run_cleanup gcloud projects remove-iam-policy-binding "$project" \
+                --member="$member" --role="$role" --all --quiet || status=1
+        done <<< "$(printf '%s\n' "$bindings" | sort -u)"
+    else
+        printf 'Could not read IAM policy for project %s.\n' "$project" >&2
+        status=1
+    fi
+
+    if ! accounts=$(gcloud iam service-accounts list --project="$project" --format='value(email)'); then
+        printf 'Could not list service accounts for project %s.\n' "$project" >&2
+        return 1
+    fi
+    while IFS= read -r email; do
+        [[ -n "$email" ]] || continue
+        if [[ "$email" == *"$PREFIX"* || "$email" == "visionone-cam-sa@$project.iam.gserviceaccount.com" ]]; then
+            run_cleanup gcloud iam service-accounts delete "$email" --project="$project" --quiet || status=1
+        fi
+    done <<< "$accounts"
+    return "$status"
+}
+
+PROJECTS=$(gcloud projects list --filter="lifecycleState=ACTIVE" --format="value(projectId)") || exit 1
+cleanup_status=0
 
 echo "The cleanup process start execution for next projects: "
 echo "$PROJECTS"
@@ -11,7 +54,6 @@ echo "--------------------------------------------------------"
 
 for PROJECT_ID in $PROJECTS; do
     echo ">> Project: $PROJECT_ID"
-    gcloud config set project $PROJECT_ID --quiet
 
     #gcloud run services list --filter="metadata.name:$PREFIX" --format="value(metadata.name)" --region=$REGION | xargs -r -I {} gcloud run services delete {} --region=$REGION --quiet
     #gcloud run jobs list --filter="metadata.name:$PREFIX" --format="value(metadata.name)" --region=$REGION | xargs -r -I {} gcloud run jobs delete {} --region=$REGION --quiet
@@ -26,8 +68,11 @@ for PROJECT_ID in $PROJECTS; do
     #gcloud secrets list --filter="name:$PREFIX" --format="value(name)" | xargs -r -I {} gcloud secrets delete {} --quiet
 
     #gcloud logging sinks list --filter="name:$PREFIX" --format="value(name)" | xargs -r -I {} gcloud logging sinks delete {} --quiet
-    gcloud iam roles list --project=$PROJECT_ID --format="value(name)" | grep -E "v1-avtd|Vision_One_CAM" | xargs -r -I {} gcloud iam roles delete {} --project=$PROJECT_ID --quiet
-    gcloud iam service-accounts list --filter="email:$PREFIX" --format="value(email)" | xargs -r -I {} gcloud iam service-accounts delete {} --quiet
+    cleanup_cam_iam "$PROJECT_ID" || cleanup_status=1
+
+    while IFS= read -r role; do
+        run_cleanup gcloud iam roles delete "$role" --project="$PROJECT_ID" --quiet
+    done < <(gcloud iam roles list --project="$PROJECT_ID" --format="value(name)" | grep -E "v1-avtd|Vision_One_CAM")
 
     TAG_KEY_NAME="vision-one-deployment-version"
     TAG_KEY_ID=$(gcloud resource-manager tags keys list --parent="projects/$PROJECT_ID" --format="value(name)" --filter="shortName=$TAG_KEY_NAME")
@@ -35,17 +80,19 @@ for PROJECT_ID in $PROJECTS; do
     if [ ! -z "$TAG_KEY_ID" ]; then
         TAG_VALUES=$(gcloud resource-manager tags values list --parent=$TAG_KEY_ID --format="value(name)")
         for val in $TAG_VALUES; do
-            gcloud resource-manager tags values delete $val --quiet
+            run_cleanup gcloud resource-manager tags values delete "$val" --quiet
         done
-        gcloud resource-manager tags keys delete $TAG_KEY_ID --quiet
-        echo "Tag deleted correctly."
+        run_cleanup gcloud resource-manager tags keys delete "$TAG_KEY_ID" --quiet
     else
         echo "Don't existe el Tag $TAG_KEY_NAME in the project $PROJECT_ID."
     fi
 
-    gcloud iam workload-identity-pools list --location="global" --filter="name:v1-workload-identity" --format="value(name)" | xargs -r -I {} gcloud iam workload-identity-pools delete {} --location="global" --quiet
+    while IFS= read -r pool; do
+        run_cleanup gcloud iam workload-identity-pools delete "$pool" --project="$PROJECT_ID" --location="global" --quiet
+    done < <(gcloud iam workload-identity-pools list --project="$PROJECT_ID" --location="global" --filter="name:v1-workload-identity" --format="value(name)")
 
     echo ">> Cleanup finish $PROJECT_ID"
 done
 
 echo "Finish."
+exit "$cleanup_status"
