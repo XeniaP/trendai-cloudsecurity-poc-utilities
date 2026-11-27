@@ -10,7 +10,7 @@ set -euo pipefail
 #  - Custom role definitions
 #  - App registrations
 #  - Service principals (orphans)
-#  - Resources tagged with the key dspm (any value)
+#  - Resources tagged with the key dspm (any value) or with a matching name prefix
 #  - Resource groups
 #
 # Usage:
@@ -98,17 +98,17 @@ list_matching_sp_ids() {
 }
 
 list_matching_custom_role_ids() {
-  az role definition list --custom-role-only true --query "[?starts_with(roleName,'$PREFIX_1') || starts_with(roleName,'$PREFIX_2') || starts_with(roleName,'$PREFIX_3')].name" -o tsv
+  az role definition list --subscription "$1" --custom-role-only true --query "[?starts_with(roleName,'$PREFIX_1') || starts_with(roleName,'$PREFIX_2') || starts_with(roleName,'$PREFIX_3')].name" -o tsv
 }
 
 list_matching_resource_groups() {
-  az group list --query "[?starts_with(name,'$PREFIX_1') || starts_with(name,'$PREFIX_2') || starts_with(name,'$PREFIX_3')].name" -o tsv
+  az group list --subscription "$1" --query "[?starts_with(name,'$PREFIX_1') || starts_with(name,'$PREFIX_2') || starts_with(name,'$PREFIX_3')].name" -o tsv
 }
 
 delete_role_assignments_for_roles() {
   # Delete role assignments whose roleDefinitionName matches our prefixes
   local ids
-  ids="$(az role assignment list --query "[?starts_with(roleDefinitionName,'$PREFIX_1') || starts_with(roleDefinitionName,'$PREFIX_2') || starts_with(roleDefinitionName,'$PREFIX_3')].id" -o tsv || true)"
+  ids="$(az role assignment list --subscription "$1" --query "[?starts_with(roleDefinitionName,'$PREFIX_1') || starts_with(roleDefinitionName,'$PREFIX_2') || starts_with(roleDefinitionName,'$PREFIX_3')].id" -o tsv || true)"
 
   echo "Matching role assignment IDs to delete (by roleDefinitionName): $ids"
 
@@ -128,6 +128,7 @@ delete_role_assignments_for_principals() {
   # Delete role assignments for matching principals (SPs). This catches assignments
   # where role name isn't prefixed but the principal belongs to our apps.
   local sp_ids="$1"
+  local subscription="$2"
   if [[ -z "${sp_ids// }" ]]; then
     log "No matching service principals found for principal-based assignment cleanup."
     return 0
@@ -137,7 +138,7 @@ delete_role_assignments_for_principals() {
   while IFS= read -r spid; do
     [[ -z "$spid" ]] && continue
     local a_ids
-    a_ids="$(az role assignment list --assignee "$spid" --query "[].id" -o tsv || true)"
+    a_ids="$(az role assignment list --subscription "$subscription" --assignee "$spid" --query "[].id" -o tsv || true)"
     if [[ -z "${a_ids// }" ]]; then
       continue
     fi
@@ -148,18 +149,20 @@ delete_role_assignments_for_principals() {
   done <<< "$sp_ids"
 }
 
-delete_custom_roles() {
-  local role_ids="$1"
-  if [[ -z "${role_ids// }" ]]; then
-    log "No matching custom roles found."
-    return 0
+delete_custom_role_assignments() {
+  local subscription="$1" role_id="$2"
+  local ids assignment_id command
+  if ! ids="$(az role assignment list --subscription "$subscription" --all --role "$role_id" \
+      --fill-principal-name false --fill-role-definition-name false --query '[].id' -o tsv)"; then
+    log "ERROR: Could not list assignments for custom role $role_id in $subscription."
+    return 1
   fi
 
-  log "Deleting custom role definitions..."
-  while IFS= read -r roleId; do
-    [[ -z "$roleId" ]] && continue
-    run "az role definition delete --name \"$roleId\""
-  done <<< "$role_ids"
+  while IFS= read -r assignment_id; do
+    [[ -z "$assignment_id" ]] && continue
+    printf -v command 'az role assignment delete --ids %q' "$assignment_id"
+    run "$command" || return 1
+  done <<< "$ids"
 }
 
 delete_app_registrations() {
@@ -207,18 +210,24 @@ delete_keyvaults_in_resource_group() {
 
 delete_dspm_resources() {
   local subscription="$1"
-  local resource_ids resource_id delete_command
-  if ! resource_ids="$(az resource list --subscription "$subscription" --tag dspm --query '[].id' -o tsv)"; then
+  local tagged_ids prefixed_ids resource_ids resource_id delete_command
+  if ! tagged_ids="$(az resource list --subscription "$subscription" --tag dspm --query '[].id' -o tsv)"; then
     log "ERROR: Could not list resources tagged dspm in subscription $subscription."
     return 1
   fi
+  if ! prefixed_ids="$(az resource list --subscription "$subscription" \
+      --query "[?starts_with(name,'$PREFIX_1') || starts_with(name,'$PREFIX_2') || starts_with(name,'$PREFIX_3')].id" -o tsv)"; then
+    log "ERROR: Could not list resources by name prefix in subscription $subscription."
+    return 1
+  fi
+  resource_ids="$(printf '%s\n' "$tagged_ids" "$prefixed_ids" | sort -u)"
 
   if [[ -z "$resource_ids" ]]; then
-    log "No resources tagged dspm found."
+    log "No resources matched the dspm tag or configured name prefixes."
     return 0
   fi
 
-  log "Deleting resources tagged dspm..."
+  log "Deleting resources matched by the dspm tag or configured name prefixes..."
   while IFS= read -r resource_id; do
     [[ -z "$resource_id" ]] && continue
     printf -v delete_command 'az resource delete --subscription %q --ids %q' "$subscription" "$resource_id"
@@ -250,6 +259,8 @@ delete_resource_groups() {
 }
 
 # ===== Main loop per subscription =====
+pending_roles=()
+cleanup_failed=0
 for sub in "${subs[@]}"; do
   log "--------------------------------------------"
   log "Processing subscription: $sub"
@@ -258,8 +269,12 @@ for sub in "${subs[@]}"; do
   # 1) Collect matching identities and roles (directory-level)
   matching_sp_ids="$(list_matching_sp_ids || true)"
   matching_app_ids="$(list_matching_app_ids || true)"
-  matching_role_ids="$(list_matching_custom_role_ids || true)"
-  matching_rgs="$(list_matching_resource_groups || true)"
+  if ! matching_role_ids="$(list_matching_custom_role_ids "$sub")"; then
+    log "ERROR: Could not list custom roles in $sub."
+    matching_role_ids=""
+    cleanup_failed=1
+  fi
+  matching_rgs="$(list_matching_resource_groups "$sub" || true)"
 
   log "Found Service Principals: $(echo "$matching_sp_ids" | sed '/^$/d' | wc -l | tr -d ' ')"
   log "Found App Registrations:  $(echo "$matching_app_ids" | sed '/^$/d' | wc -l | tr -d ' ')"
@@ -267,24 +282,45 @@ for sub in "${subs[@]}"; do
   log "Found Resource Groups:    $(echo "$matching_rgs" | sed '/^$/d' | wc -l | tr -d ' ')"
 
   # 2) Delete role assignments first
-  delete_role_assignments_for_roles
-  delete_role_assignments_for_principals "$matching_sp_ids"
+  delete_role_assignments_for_roles "$sub"
+  delete_role_assignments_for_principals "$matching_sp_ids" "$sub"
+  while IFS= read -r role_id; do
+    [[ -z "$role_id" ]] && continue
+    if delete_custom_role_assignments "$sub" "$role_id"; then
+      pending_roles+=("$sub $role_id")
+    else
+      log "ERROR: Could not clean up assignments for custom role $role_id in $sub."
+      cleanup_failed=1
+    fi
+  done <<< "$matching_role_ids"
 
-  # 3) Delete custom roles
-  delete_custom_roles "$matching_role_ids"
-
-  # 4) Delete tagged resources before deleting resource groups
+  # 3) Delete matching resources before deleting resource groups
   delete_dspm_resources "$sub"
   delete_resource_groups "$matching_rgs"
 
   delete_keyvaults_in_resource_group "$sub"
 
-  # 5) Delete apps and SPs
+  # 4) Delete apps and SPs
   #delete_app_registrations "$matching_app_ids"
   #delete_service_principals "$matching_sp_ids"
 
   log "Done subscription: $sub"
 done
+
+# A custom role can have assignments in several selected subscriptions.
+for pending_role in "${pending_roles[@]}"; do
+  read -r sub role_id <<< "$pending_role"
+  printf -v delete_command 'az role definition delete --subscription %q --name %q' "$sub" "$role_id"
+  if ! run "$delete_command"; then
+    log "ERROR: Could not delete custom role $role_id in $sub. Check the Azure error and the role's assignable scopes."
+    cleanup_failed=1
+  fi
+done
+
+if [[ "$cleanup_failed" == "1" ]]; then
+  log "=== Cleanup finished with errors ==="
+  exit 1
+fi
 
 log "=== Cleanup finished ==="
 log "Tip: Run again with DRY_RUN=1 to verify nothing remains."
