@@ -16,14 +16,17 @@ run_cleanup() {
 }
 
 cleanup_cam_iam() {
-    local project="$1" bindings role member accounts email
-    local deleted_member_pattern='^deleted:serviceAccount:vision-one-service-account@[a-z][a-z0-9-]*\.iam\.gserviceaccount\.com\?uid=[0-9]+$'
+    local project="$1" bindings role member accounts email account_id
+    local cam_account_id='visionone-cam-sa[a-z0-9-]*'
+    local account_domain='@[a-z][a-z0-9-]*\.iam\.gserviceaccount\.com'
+    local active_member_pattern="^serviceAccount:${cam_account_id}${account_domain}$"
+    local deleted_member_pattern="^deleted:serviceAccount:(${cam_account_id}|vision-one-service-account)${account_domain}"'\?uid=[0-9]+$'
     local status=0
 
     if bindings=$(gcloud projects get-iam-policy "$project" \
         --flatten='bindings[].members' --format='value(bindings.role,bindings.members)'); then
         while IFS=$'\t' read -r role member; do
-            [[ -n "$role" && "$member" =~ $deleted_member_pattern ]] || continue
+            [[ -n "$role" && ( "$member" =~ $active_member_pattern || "$member" =~ $deleted_member_pattern ) ]] || continue
             run_cleanup gcloud projects remove-iam-policy-binding "$project" \
                 --member="$member" --role="$role" --all --quiet || status=1
         done <<< "$(printf '%s\n' "$bindings" | sort -u)"
@@ -37,8 +40,8 @@ cleanup_cam_iam() {
         return 1
     fi
     while IFS= read -r email; do
-        [[ -n "$email" ]] || continue
-        if [[ "$email" == *"$PREFIX"* || "$email" == "visionone-cam-sa@$project.iam.gserviceaccount.com" ]]; then
+        account_id=${email%%@*}
+        if [[ "$account_id" == *"$PREFIX"* || "$account_id" =~ ^${cam_account_id}$ ]]; then
             run_cleanup gcloud iam service-accounts delete "$email" --project="$project" --quiet || status=1
         fi
     done <<< "$accounts"
@@ -70,9 +73,17 @@ for PROJECT_ID in $PROJECTS; do
     #gcloud logging sinks list --filter="name:$PREFIX" --format="value(name)" | xargs -r -I {} gcloud logging sinks delete {} --quiet
     cleanup_cam_iam "$PROJECT_ID" || cleanup_status=1
 
-    while IFS= read -r role; do
-        run_cleanup gcloud iam roles delete "$role" --project="$PROJECT_ID" --quiet
-    done < <(gcloud iam roles list --project="$PROJECT_ID" --format="value(name)" | grep -E "v1-avtd|Vision_One_CAM")
+    if role_ids=$(gcloud iam roles list --project="$PROJECT_ID" \
+        --filter="name~'/roles/[^/]*($PREFIX|Vision_One_CAM)' OR title~'^Trend Vision One Auto-Detect Scan Role$'" \
+        --format='value(name.segment(-1))'); then
+        while IFS= read -r role_id; do
+            [[ -n "$role_id" ]] || continue
+            run_cleanup gcloud iam roles delete "$role_id" --project="$PROJECT_ID" --quiet || cleanup_status=1
+        done <<< "$role_ids"
+    else
+        printf 'Could not list custom roles for project %s.\n' "$PROJECT_ID" >&2
+        cleanup_status=1
+    fi
 
     TAG_KEY_NAME="vision-one-deployment-version"
     TAG_KEY_ID=$(gcloud resource-manager tags keys list --parent="projects/$PROJECT_ID" --format="value(name)" --filter="shortName=$TAG_KEY_NAME")
