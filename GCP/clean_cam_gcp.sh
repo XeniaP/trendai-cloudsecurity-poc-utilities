@@ -1,5 +1,6 @@
 #!/bin/bash
 # Preview the cleanup across active, visible projects with DRY_RUN=1.
+# Requires gcloud and Python 3.
 
 PREFIX="v1-avtd"
 REGION="us-east4" 
@@ -15,23 +16,68 @@ run_cleanup() {
     fi
 }
 
-cleanup_cam_iam() {
-    local project="$1" bindings role member accounts email
-    local deleted_member_pattern='^deleted:serviceAccount:vision-one-service-account@[a-z][a-z0-9-]*\.iam\.gserviceaccount\.com\?uid=[0-9]+$'
-    local status=0
+list_cam_project_bindings() {
+    local policy
+    policy=$(gcloud projects get-iam-policy "$1" --format=json) || return 1
+    python3 -c '
+import json
+import re
+import sys
 
-    if bindings=$(gcloud projects get-iam-policy "$project" \
-        --flatten='bindings[].members' --format='value(bindings.role,bindings.members)'); then
-        while IFS=$'\t' read -r role member; do
-            [[ -n "$role" && "$member" =~ $deleted_member_pattern ]] || continue
-            run_cleanup gcloud projects remove-iam-policy-binding "$project" \
-                --member="$member" --role="$role" --all --quiet || status=1
-        done <<< "$(printf '%s\n' "$bindings" | sort -u)"
-    else
-        printf 'Could not read IAM policy for project %s.\n' "$project" >&2
-        status=1
+deleted_cam = re.compile(
+    r"deleted:serviceAccount:(?:vision-one-service-account|visionone-cam-sa)"
+    r"@[a-z][a-z0-9-]*\.iam\.gserviceaccount\.com\?uid=[0-9]+"
+)
+policy = json.load(sys.stdin)
+matches = {
+    (binding["role"], member)
+    for binding in policy.get("bindings", [])
+    for member in binding["members"]
+    if deleted_cam.fullmatch(member)
+}
+for role, member in sorted(matches):
+    print(f"{role}\t{member}")
+' <<< "$policy"
+}
+
+cleanup_cam_project_bindings() {
+    local project="$1" bindings role member remaining
+    if ! bindings=$(list_cam_project_bindings "$project"); then
+        printf 'Could not read IAM bindings for project %s.\n' "$project" >&2
+        return 1
+    fi
+    if [[ -z "$bindings" ]]; then
+        printf 'No matching deleted CAM service accounts in the IAM policy of %s.\n' "$project"
+        return 0
     fi
 
+    local status=0
+    while IFS=$'\t' read -r role member; do
+        printf 'IAM match in %s: %s %s\n' "$project" "$role" "$member"
+        if ! run_cleanup gcloud projects remove-iam-policy-binding "$project" \
+            --member="$member" --role="$role" --all --quiet; then
+            printf 'Could not remove IAM binding in %s: %s %s\n' "$project" "$role" "$member" >&2
+            status=1
+        fi
+    done <<< "$bindings"
+
+    if [[ "$DRY_RUN" != 1 ]]; then
+        if ! remaining=$(list_cam_project_bindings "$project"); then
+            printf 'Could not verify IAM cleanup in %s.\n' "$project" >&2
+            return 1
+        fi
+        if [[ -n "$remaining" ]]; then
+            printf 'Matching IAM bindings remain in %s:\n%s\n' "$project" "$remaining" >&2
+            return 1
+        fi
+        printf 'Verified no matching deleted CAM bindings remain in %s.\n' "$project"
+    fi
+    return "$status"
+}
+
+cleanup_cam_service_accounts() {
+    local project="$1" accounts email
+    local status=0
     if ! accounts=$(gcloud iam service-accounts list --project="$project" --format='value(email)'); then
         printf 'Could not list service accounts for project %s.\n' "$project" >&2
         return 1
@@ -45,6 +91,11 @@ cleanup_cam_iam() {
     return "$status"
 }
 
+if ! command -v python3 >/dev/null 2>&1; then
+    printf 'Python 3 is required to read project IAM policies.\n' >&2
+    exit 1
+fi
+
 PROJECTS=$(gcloud projects list --filter="lifecycleState=ACTIVE" --format="value(projectId)") || exit 1
 cleanup_status=0
 
@@ -54,21 +105,7 @@ echo "--------------------------------------------------------"
 
 for PROJECT_ID in $PROJECTS; do
     echo ">> Project: $PROJECT_ID"
-
-    #gcloud run services list --filter="metadata.name:$PREFIX" --format="value(metadata.name)" --region=$REGION | xargs -r -I {} gcloud run services delete {} --region=$REGION --quiet
-    #gcloud run jobs list --filter="metadata.name:$PREFIX" --format="value(metadata.name)" --region=$REGION | xargs -r -I {} gcloud run jobs delete {} --region=$REGION --quiet
-
-    #gcloud eventarc triggers list --filter="name:$PREFIX" --format="value(name)" --location=$REGION | xargs -r -I {} gcloud eventarc triggers delete {} --location=$REGION --quiet
-    #gcloud workflows delete "${PREFIX}-disk-scan-workflow" --location=$REGION --quiet 2>/dev/null
-
-    #gcloud pubsub subscriptions list --filter="name:$PREFIX" --format="value(name)" | xargs -r -I {} gcloud pubsub subscriptions delete {} --quiet
-    #gcloud pubsub topics list --filter="name:$PREFIX" --format="value(name)" | xargs -r -I {} gcloud pubsub topics delete {} --quiet
-
-    #gsutil ls | grep "$PREFIX" | xargs -r -I {} gsutil rm -r {}
-    #gcloud secrets list --filter="name:$PREFIX" --format="value(name)" | xargs -r -I {} gcloud secrets delete {} --quiet
-
-    #gcloud logging sinks list --filter="name:$PREFIX" --format="value(name)" | xargs -r -I {} gcloud logging sinks delete {} --quiet
-    cleanup_cam_iam "$PROJECT_ID" || cleanup_status=1
+    cleanup_cam_service_accounts "$PROJECT_ID" || cleanup_status=1
 
     while IFS= read -r role; do
         run_cleanup gcloud iam roles delete "$role" --project="$PROJECT_ID" --quiet
@@ -92,6 +129,11 @@ for PROJECT_ID in $PROJECTS; do
     done < <(gcloud iam workload-identity-pools list --project="$PROJECT_ID" --location="global" --filter="name:v1-workload-identity" --format="value(name)")
 
     echo ">> Cleanup finish $PROJECT_ID"
+done
+
+# Sweep every project after deleting accounts, which can leave IAM entries with a UID in other projects.
+for PROJECT_ID in $PROJECTS; do
+    cleanup_cam_project_bindings "$PROJECT_ID" || cleanup_status=1
 done
 
 echo "Finish."
