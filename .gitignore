@@ -1,2 +1,3 @@
 *.log
 /AWS/avtd-cost-calculator
+/Modules_Test_Guide/*
